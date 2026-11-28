@@ -1,0 +1,24 @@
+# Build artifacts
+/simplecalc
+*.o
+*.obj
+*.out
+*.exe
+*.a
+*.so
+*.dylib
+
+# Debug / crash dumps
+core
+core.*
+vgcore.*
+
+# Editor / OS junk
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/
+
+# Local agent instructions
+AGENTS.md
