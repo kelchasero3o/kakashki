@@ -375,6 +375,10 @@ collect_temps() {
 # ---------------------------------------------------------------------------
 
 out=()
+frame_lines=()
+prev_lines=()
+prev_w=0
+prev_h=0
 
 rule() {
     local label=$1 pad
@@ -680,13 +684,33 @@ render() {
     if (( ${#out[@]} > H - 1 )); then
         out=("${out[@]:0:H-1}")
     fi
+    frame_lines=()
     local i
     for (( i = 0; i < ${#out[@]}; i++ )); do
-        printf '%s\n' "$(fit_line "${out[i]}" "$((W - 1))")"
+        frame_lines+=("$(fit_line "${out[i]}" "$((W - 1))")")
     done
     if (( IS_TTY )); then
-        printf '%s\n' "$(fit_line " ${C_DIM}q/Esc ${DASH} выход ${DOT} r ${DASH} обновить ${DOT} автообновление ${REFRESH} с${C_RESET}" "$((W - 1))")"
+        frame_lines+=("$(fit_line " ${C_DIM}q/Esc ${DASH} выход ${DOT} r ${DASH} обновить ${DOT} автообновление ${REFRESH} с${C_RESET}" "$((W - 1))")")
     fi
+}
+
+# Полная отрисовка: очистить экран и напечатать все строки кадра.
+print_full_frame() {
+    printf '\033[H\033[2J'
+    local i
+    for (( i = 0; i < ${#frame_lines[@]}; i++ )); do
+        printf '%s\n' "${frame_lines[i]}"
+    done
+}
+
+# Частичное обновление: переписать только строки, изменившиеся с прошлого кадра.
+update_frame() {
+    local i
+    for (( i = 0; i < ${#frame_lines[@]}; i++ )); do
+        if [[ ${prev_lines[i]:-} != ${frame_lines[i]} ]]; then
+            printf '\033[%d;1H%s\033[K' "$(( i + 1 ))" "${frame_lines[i]}"
+        fi
+    done
 }
 
 # ---------------------------------------------------------------------------
@@ -709,12 +733,21 @@ remember_cpu
 sleep 0.35
 
 if (( IS_TTY )); then
+    first=1
     while :; do
         get_size
         read_cpu_stats
         calc_cpu
-        printf '\033[H\033[2J'
         render
+        if (( first )) || (( W != prev_w || H != prev_h )) || (( ${#frame_lines[@]} != ${#prev_lines[@]} )); then
+            print_full_frame
+        else
+            update_frame
+        fi
+        first=0
+        prev_w=$W
+        prev_h=$H
+        prev_lines=("${frame_lines[@]}")
         remember_cpu
         key=
         if IFS= read -r -s -n 1 -t "$REFRESH" key; then
@@ -730,6 +763,9 @@ else
     read_cpu_stats
     calc_cpu
     render
+    for (( i = 0; i < ${#frame_lines[@]}; i++ )); do
+        printf '%s\n' "${frame_lines[i]}"
+    done
 fi
 
 exit 0
