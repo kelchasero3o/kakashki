@@ -5,6 +5,7 @@
 - **Nginx** — единая точка входа, проксирует запросы в Java.
 - **Java 21** — HTTP-сервер из JDK (`com.sun.net.httpserver`), без Spring и других фреймворков.
 - **PostgreSQL 16** — логины и хеши паролей.
+- **REST API** `/api/v1/*` на Gson — JSON рядом с HTML-страницами.
 - Пароли хранятся как **PBKDF2-HMAC-SHA256** (210 000 итераций, случайная соль), в открытом виде — никогда.
 
 ## Запуск
@@ -37,8 +38,8 @@ docker compose down -v              # остановить и УДАЛИТЬ б�
 my-java-service/
 ├── docker-compose.yml   # db + app + nginx, healthcheck, лимит логов
 ├── nginx.conf           # проксирование на app:8000
-├── Dockerfile           # сборка: JDK 21 + JDBC-драйвер -> JRE 21
-├── Server.java          # весь бэкенд и HTML-страницы
+├── Dockerfile           # сборка: JDK 21 + JDBC-драйвер + Gson -> JRE 21
+├── Server.java          # весь бэкенд: HTML-страницы и REST API
 ├── .env                 # пароль БД и порт (в .gitignore)
 └── .dockerignore
 ```
@@ -50,12 +51,14 @@ my-java-service/
 3. Java → `db:5432` через JDBC (DNS-имя `db`).
 4. `db` наружу не проброшен: доступен только контейнерам.
 
-Маршруты: `/` → редирект, `/register`, `/login`, `/profile`, `/logout` (POST), `/health`.
+Маршруты HTML: `/` → редирект, `/register`, `/login`, `/profile`, `/logout` (POST), `/health`.
+
+Маршруты REST API: `GET /api/v1/health`, `POST /api/v1/users`, `POST /api/v1/sessions`, `GET /api/v1/me`, `DELETE /api/v1/sessions/current` (нужен заголовок `X-CSRF-Token`, который возвращает вход).
 
 ## Ограничения первой версии
 
 - Сессии хранятся **в памяти** Java-процесса: после `docker compose restart app` все пользователи разлогинятся, хотя записи в БД останутся.
-- Нет CSRF-токена: защита только за счёт `SameSite=Lax` на cookie сессии.
+- Нет CSRF-токена в HTML-формах: защита только за счёт `SameSite=Lax` на cookie сессии (в API токен обязателен).
 - Нет rate limiting — пароль можно перебирать без ограничений.
 - Соединение с БД открывается на каждый запрос (без пула). Для нагрузки нужен HikariCP.
 - Нет HTTPS: для продакшена нужен сертификат (Let's Encrypt) и `Secure` в cookie.

@@ -1,3 +1,8 @@
+import com.google.gson.Gson;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParseException;
+import com.google.gson.JsonParser;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
@@ -24,6 +29,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -56,7 +62,23 @@ public class Server {
     static final DateTimeFormatter DATE_FORMAT =
             DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm").withZone(ZoneId.systemDefault());
 
-    record Session(String username, Instant expiresAt) {}
+    record Session(String username, String csrf, Instant expiresAt) {}
+    record CreatedSession(String id, String csrf) {}
+    record UserRow(long id, String username, String passwordHash, Instant createdAt) {}
+
+    static final Gson GSON = new Gson();
+
+    /** Ошибка API, которую нужно отдать клиенту как JSON с конкретным статусом. */
+    static final class ApiException extends RuntimeException {
+        final int status;
+        final String code;
+
+        ApiException(int status, String code, String message) {
+            super(message);
+            this.status = status;
+            this.code = code;
+        }
+    }
 
     public static void main(String[] args) throws Exception {
         waitForDatabase();
@@ -65,6 +87,7 @@ public class Server {
         HttpServer server = HttpServer.create(new InetSocketAddress(PORT), 0);
         server.createContext("/", Server::handleRoot);
         server.createContext("/health", Server::handleHealth);
+        server.createContext("/api", Server::handleApi);
         server.createContext("/register", Server::handleRegister);
         server.createContext("/login", Server::handleLogin);
         server.createContext("/profile", Server::handleProfile);
@@ -162,13 +185,14 @@ public class Server {
     // Сессии
     // ------------------------------------------------------------------
 
-    static String createSession(String username) {
+    static CreatedSession createSession(String username) {
         Instant now = Instant.now();
         SESSIONS.values().removeIf(s -> s.expiresAt().isBefore(now));
 
         String id = UUID.randomUUID().toString().replace("-", "");
-        SESSIONS.put(id, new Session(username, now.plus(SESSION_TTL)));
-        return id;
+        String csrf = UUID.randomUUID().toString().replace("-", "");
+        SESSIONS.put(id, new Session(username, csrf, now.plus(SESSION_TTL)));
+        return new CreatedSession(id, csrf);
     }
 
     static Optional<String> currentUser(HttpExchange ex) {
@@ -286,8 +310,8 @@ public class Server {
             return;
         }
 
-        String sessionId = createSession(username);
-        setSessionCookie(ex, sessionId);
+        CreatedSession session = createSession(username);
+        setSessionCookie(ex, session.id());
         System.out.println("Вход выполнен: " + username);
         redirect(ex, "/profile");
     }
@@ -352,6 +376,239 @@ public class Server {
             }
         }
         return Optional.empty();
+    }
+
+    // ------------------------------------------------------------------
+    // REST API (JSON): /api/v1/*
+    // ------------------------------------------------------------------
+
+    static void handleApi(HttpExchange ex) {
+        try {
+            routeApi(ex);
+        } catch (ApiException e) {
+            try {
+                sendApiError(ex, e.status, e.code, e.getMessage());
+            } catch (IOException ignored) {
+                // Ответ уже частично отправлен — писать больше нельзя.
+            }
+        } catch (Exception e) {
+            System.err.println("Ошибка API: " + e);
+            try {
+                sendApiError(ex, 500, "INTERNAL_ERROR", "Внутренняя ошибка сервера.");
+            } catch (IOException ignored) {
+                // Ответ уже частично отправлен — писать больше нельзя.
+            }
+        } finally {
+            ex.close();
+        }
+    }
+
+    static void routeApi(HttpExchange ex) throws Exception {
+        String path = ex.getRequestURI().getPath();
+
+        switch (path) {
+            case "/api/v1/health" -> {
+                requireMethod(ex, "GET");
+                sendJson(ex, 200, Map.of("status", "ok"));
+            }
+            case "/api/v1/users" -> {
+                requireMethod(ex, "POST");
+                apiRegister(ex);
+            }
+            case "/api/v1/sessions" -> {
+                requireMethod(ex, "POST");
+                apiLogin(ex);
+            }
+            case "/api/v1/sessions/current" -> {
+                requireMethod(ex, "DELETE");
+                apiLogout(ex);
+            }
+            case "/api/v1/me" -> {
+                requireMethod(ex, "GET");
+                apiMe(ex);
+            }
+            default -> throw new ApiException(404, "NOT_FOUND", "Ресурс не найден.");
+        }
+    }
+
+    /** POST /api/v1/users — регистрация. */
+    static void apiRegister(HttpExchange ex) throws Exception {
+        JsonObject json = readJson(ex);
+        String username = stringField(json, "username").trim();
+        String password = stringField(json, "password");
+
+        String error = validate(username, password);
+        if (error != null) {
+            throw new ApiException(400, "VALIDATION_ERROR", error);
+        }
+
+        try (Connection conn = db();
+             PreparedStatement ps = conn.prepareStatement(
+                     "INSERT INTO users (username, password_hash) VALUES (?, ?)")) {
+            ps.setString(1, username);
+            ps.setString(2, hashPassword(password));
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            if ("23505".equals(e.getSQLState())) {
+                throw new ApiException(409, "USERNAME_TAKEN", "Такой логин уже занят.");
+            }
+            throw e;
+        }
+
+        UserRow user = findUser(username)
+                .orElseThrow(() -> new IllegalStateException("Пользователь не найден после вставки"));
+        System.out.println("API: зарегистрирован пользователь " + username);
+        ex.getResponseHeaders().set("Location", "/api/v1/me");
+        sendJson(ex, 201, userJson(user));
+    }
+
+    /** POST /api/v1/sessions — вход, создание сессии. */
+    static void apiLogin(HttpExchange ex) throws Exception {
+        JsonObject json = readJson(ex);
+        String username = stringField(json, "username").trim();
+        String password = stringField(json, "password");
+
+        Optional<UserRow> user = findUser(username);
+        boolean ok = user.isPresent() && verifyPassword(password, user.get().passwordHash());
+        if (!ok) {
+            throw new ApiException(401, "INVALID_CREDENTIALS", "Неверный логин или пароль.");
+        }
+
+        CreatedSession session = createSession(username);
+        setSessionCookie(ex, session.id());
+        System.out.println("API: вход выполнен " + username);
+
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("username", username);
+        body.put("csrfToken", session.csrf());
+        ex.getResponseHeaders().set("Location", "/api/v1/sessions/current");
+        sendJson(ex, 201, body);
+    }
+
+    /** GET /api/v1/me — данные текущего пользователя. */
+    static void apiMe(HttpExchange ex) throws Exception {
+        Optional<String> username = currentUser(ex);
+        if (username.isEmpty()) {
+            throw new ApiException(401, "UNAUTHORIZED", "Требуется авторизация.");
+        }
+
+        UserRow user = findUser(username.get())
+                .orElseThrow(() -> new ApiException(401, "UNAUTHORIZED", "Пользователь не найден."));
+        sendJson(ex, 200, userJson(user));
+    }
+
+    /** DELETE /api/v1/sessions/current — выход. Требует X-CSRF-Token. */
+    static void apiLogout(HttpExchange ex) throws Exception {
+        String sid = readCookie(ex, SESSION_COOKIE);
+        Session session = sid == null ? null : SESSIONS.get(sid);
+        if (session == null || session.expiresAt().isBefore(Instant.now())) {
+            if (sid != null) {
+                SESSIONS.remove(sid);
+            }
+            throw new ApiException(401, "UNAUTHORIZED", "Требуется авторизация.");
+        }
+
+        String token = ex.getRequestHeaders().getFirst("X-CSRF-Token");
+        if (!session.csrf().equals(token)) {
+            throw new ApiException(403, "CSRF_TOKEN_INVALID",
+                    "Отсутствует или неверен заголовок X-CSRF-Token.");
+        }
+
+        SESSIONS.remove(sid);
+        clearSessionCookie(ex);
+        System.out.println("API: выход выполнен " + session.username());
+        sendNoContent(ex);
+    }
+
+    static void requireMethod(HttpExchange ex, String allowed) {
+        if (!allowed.equals(ex.getRequestMethod())) {
+            ex.getResponseHeaders().set("Allow", allowed);
+            throw new ApiException(405, "METHOD_NOT_ALLOWED",
+                    "Метод " + ex.getRequestMethod() + " не поддерживается. Разрешён: " + allowed + ".");
+        }
+    }
+
+    static JsonObject readJson(HttpExchange ex) throws IOException {
+        String contentType = ex.getRequestHeaders().getFirst("Content-Type");
+        if (contentType != null
+                && !contentType.toLowerCase(Locale.ROOT).startsWith("application/json")) {
+            throw new ApiException(415, "UNSUPPORTED_MEDIA_TYPE",
+                    "Ожидается Content-Type: application/json.");
+        }
+
+        byte[] raw = ex.getRequestBody().readNBytes(64 * 1024);
+        if (raw.length == 0) {
+            throw new ApiException(400, "EMPTY_BODY", "Тело запроса пустое.");
+        }
+
+        try {
+            JsonElement parsed = JsonParser.parseString(new String(raw, StandardCharsets.UTF_8));
+            if (!parsed.isJsonObject()) {
+                throw new ApiException(400, "INVALID_JSON", "Ожидается JSON-объект.");
+            }
+            return parsed.getAsJsonObject();
+        } catch (JsonParseException e) {
+            throw new ApiException(400, "INVALID_JSON", "Некорректный JSON.");
+        }
+    }
+
+    static String stringField(JsonObject json, String name) {
+        JsonElement value = json.get(name);
+        if (value == null || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString()) {
+            throw new ApiException(400, "VALIDATION_ERROR",
+                    "Поле '" + name + "' обязательно и должно быть строкой.");
+        }
+        return value.getAsString();
+    }
+
+    static Optional<UserRow> findUser(String username) throws SQLException {
+        try (Connection conn = db();
+             PreparedStatement ps = conn.prepareStatement(
+                     "SELECT id, username, password_hash, created_at FROM users WHERE username = ?")) {
+            ps.setString(1, username);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return Optional.empty();
+                }
+                OffsetDateTime createdAt = rs.getObject("created_at", OffsetDateTime.class);
+                return Optional.of(new UserRow(
+                        rs.getLong("id"),
+                        rs.getString("username"),
+                        rs.getString("password_hash"),
+                        createdAt.toInstant()));
+            }
+        }
+    }
+
+    static Map<String, Object> userJson(UserRow user) {
+        Map<String, Object> json = new LinkedHashMap<>();
+        json.put("id", user.id());
+        json.put("username", user.username());
+        json.put("createdAt", user.createdAt().toString());
+        return json;
+    }
+
+    static void sendJson(HttpExchange ex, int status, Object body) throws IOException {
+        byte[] bytes = GSON.toJson(body).getBytes(StandardCharsets.UTF_8);
+        ex.getResponseHeaders().set("Content-Type", "application/json; charset=UTF-8");
+        ex.getResponseHeaders().set("X-Content-Type-Options", "nosniff");
+        ex.getResponseHeaders().set("Cache-Control", "no-store");
+        ex.sendResponseHeaders(status, bytes.length);
+        try (OutputStream os = ex.getResponseBody()) {
+            os.write(bytes);
+        }
+    }
+
+    static void sendNoContent(HttpExchange ex) throws IOException {
+        ex.sendResponseHeaders(204, -1);
+        ex.close();
+    }
+
+    static void sendApiError(HttpExchange ex, int status, String code, String message) throws IOException {
+        Map<String, Object> error = new LinkedHashMap<>();
+        error.put("code", code);
+        error.put("message", message);
+        sendJson(ex, status, Map.of("error", error));
     }
 
     // ------------------------------------------------------------------

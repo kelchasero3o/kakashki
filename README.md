@@ -67,6 +67,7 @@
 - Защита от SQL-инъекций (`PreparedStatement`) и от повторной регистрации одного логина (`UNIQUE` + ответ `409`).
 - Пароли не хранятся в открытом виде: PBKDF2-HMAC-SHA256, 210 000 итераций, случайная соль для каждого пользователя.
 - Healthcheck-эндпоинт `/health` для Docker и мониторинга.
+- REST API `/api/v1/*` с JSON — для `curl`, SPA и мобильных приложений (отдельно от HTML-страниц).
 
 ## 🧰 Использованный стек
 
@@ -75,6 +76,7 @@
 | Веб-сервер | Nginx (`nginx:alpine`) | Единая точка входа, обратный прокси, буферизация, место для TLS и статики |
 | Бэкенд | Java 21 (`eclipse-temurin`), `com.sun.net.httpserver.HttpServer` | HTTP-сервер из JDK, **без Spring и других фреймворков** |
 | Доступ к БД | JDBC + драйвер PostgreSQL 42.7.3 | Обычные `PreparedStatement`, никакой ORM |
+| JSON | Gson 2.11 | Разбор запросов и сериализация ответов REST API |
 | База данных | PostgreSQL 16 (`postgres:16-alpine`) | Хранение пользователей и хешей паролей |
 | Хеширование | `PBKDF2WithHmacSHA256` из JDK | Медленный хеш со случайной солью |
 | Контейнеризация | Docker + Docker Compose v2 | Три изолированных контейнера, общая сеть, том для данных |
@@ -146,6 +148,8 @@ HTTP_PORT=8090
 
 ## 🛣 Маршруты
 
+### HTML-страницы
+
 | Метод | Путь | Назначение | Ответ |
 |:--|:--|:--|:--|
 | `GET` | `/` | Редирект в зависимости от сессии | `302` → `/profile` или `/login` |
@@ -157,9 +161,70 @@ HTTP_PORT=8090
 | `POST` | `/logout` | Удаление сессии | `302` → `/login?logout=1`, cookie очищается |
 | `GET` | `/health` | Проверка живости | `200` `ok` |
 
-Это **не REST API**: сервер отдаёт готовый HTML и редиректы, а не JSON. REST-слой (`/api/*`) — в планах.
+Это серверный рендеринг: браузер получает готовый HTML и редиректы. Для программных клиентов ниже есть отдельный JSON API — он работает поверх тех же сессий и того же Nginx.
 
 Остальные пути получают `404`, неподдерживаемые методы — `405`.
+
+### REST API
+
+JSON-интерфейс `/api/v1/*`. Ничего дополнительно поднимать не нужно: запросы идут через тот же Nginx и тот же контейнер `app`, что и страницы.
+
+| Метод | Путь | Назначение | Успешный ответ |
+|:--|:--|:--|:--|
+| `GET` | `/api/v1/health` | Проверка живости | `200 {"status":"ok"}` |
+| `POST` | `/api/v1/users` | Регистрация | `201` + `{id, username, createdAt}` |
+| `POST` | `/api/v1/sessions` | Вход | `201` + `{username, csrfToken}` + cookie `SID` |
+| `GET` | `/api/v1/me` | Текущий пользователь | `200` + `{id, username, createdAt}` |
+| `DELETE` | `/api/v1/sessions/current` | Выход (нужен `X-CSRF-Token`) | `204 No Content` |
+
+Клиент присылает `Content-Type: application/json` и тело вида:
+
+```json
+{"username":"api_user","password":"secret123"}
+```
+
+Пример полного сценария:
+
+```sh
+# 1. Регистрация -> 201
+curl -i -X POST http://localhost:8080/api/v1/users \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"api_user","password":"secret123"}'
+# {"id":5,"username":"api_user","createdAt":"2026-11-30T06:56:01.855118Z"}
+
+# 2. Вход -> 201, cookie в файл, csrfToken в ответе
+curl -c /tmp/c.txt http://localhost:8080/api/v1/sessions \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"api_user","password":"secret123"}'
+# {"username":"api_user","csrfToken":"f09e1257..."}
+
+# 3. Кто я -> 200
+curl -b /tmp/c.txt http://localhost:8080/api/v1/me
+
+# 4. Выход -> 204 (подставь csrfToken из шага 2)
+curl -b /tmp/c.txt -X DELETE \
+  -H "X-CSRF-Token: f09e1257..." \
+  http://localhost:8080/api/v1/sessions/current
+```
+
+Ошибки всегда приходят в одном формате:
+
+```json
+{"error":{"code":"USERNAME_TAKEN","message":"Такой логин уже занят."}}
+```
+
+| Код | Когда |
+|:--|:--|
+| `400` | невалидные поля, пустое тело или битый JSON |
+| `401` | нет сессии или неверный логин/пароль |
+| `403` | отсутствует или неверен `X-CSRF-Token` |
+| `404` | неизвестный ресурс API |
+| `405` | неподдерживаемый метод (в ответе есть заголовок `Allow`) |
+| `409` | логин уже занят |
+| `415` | `Content-Type` не `application/json` |
+| `500` | внутренняя ошибка сервера |
+
+Почему нужен `X-CSRF-Token`: API использует cookie-сессию, а значит теоретически подвержен CSRF. Токен выдаётся при входе и обязателен для действий, меняющих состояние сессии (`DELETE`). Регистрация и вход токена не требуют — они ещё не используют сессию.
 
 ## 🗄 База данных
 
@@ -200,9 +265,11 @@ CREATE TABLE users (
 - **Логи ограничены** (`max-size: 10m`, `max-file: 3`), чтобы не забить диск.
 - Ответы содержат `X-Content-Type-Options: nosniff` и `Referrer-Policy: same-origin`.
 
+- **CSRF-токен в API** — обязательный заголовок `X-CSRF-Token` для `DELETE /api/v1/sessions/current`.
+
 Чего пока нет (осознанные ограничения первой версии):
 
-- CSRF-токена — защита только за счёт `SameSite=Lax`;
+- HTML-формы без CSRF-токена — защита только за счёт `SameSite=Lax`;
 - rate limiting — пароль можно перебирать без ограничений;
 - HTTPS — трафик идёт по HTTP, cookie без флага `Secure`;
 - пула соединений — коннект к БД открывается на каждый запрос;
@@ -221,7 +288,7 @@ docker compose up -d --build
 
 Что происходит по шагам:
 
-1. Собирается образ `app`: JDK 21 компилирует `Server.java`, скачивается JDBC-драйвер.
+1. Собирается образ `app`: JDK 21 компилирует `Server.java`, скачиваются JDBC-драйвер и Gson.
 2. Создаётся сеть `my-java-service_backend` и том `my-java-service_pgdata`.
 3. Стартует `db`, healthcheck `pg_isready` ждёт готовности PostgreSQL.
 4. Стартует `app`, подключается к БД и создаёт таблицу `users`.
@@ -385,7 +452,7 @@ docker compose exec db psql -U appuser -d appdb \
 - **Нет rate limiting** — ограничить попытки входа по IP/логину.
 - **Нет HTTPS** — сертификат (например, Let's Encrypt) и флаг `Secure` у cookie.
 - **Соединение с БД на каждый запрос** — подключить пул (HikariCP).
-- **Нет REST API** — добавить `/api/*` с JSON, оставив HTML-страницы как есть.
+- **API использует cookie-сессии** — нет Bearer/JWT для клиентов без cookie (мобильные приложения, сторонние сервисы).
 - **Нет тестов и CI** — сейчас проверка только ручная, командами выше.
 
 ---
